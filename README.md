@@ -5,9 +5,59 @@ Hands-on experiments with small open LLMs, built alongside my university course 
 | # | Experiment | Course topic | Status |
 |---|---|---|---|
 | 01 | Decoding strategies: greedy vs. temperature / top-k / top-p on Phi-3 | Week 1, 3 | planned |
-| 02 | Quantization benchmark: bf16 vs. 8-bit vs. 4-bit (VRAM, speed, quality) | Week 1, 3 | waiting for GPU |
+| 02 | [Quantization benchmark](notebooks/02_quantization_benchmark.ipynb): 16-bit vs. 8-bit vs. 4-bit (memory, speed, quality, Turkish vs. English) | Week 1, 3 | ✅ done |
 | 03 | [Turkish tokenization](notebooks/03_turkish_tokenization.ipynb): how much more do LLM tokenizers charge for Turkish? | Week 2 | ✅ done |
 | 04 | [Training a Turkish tokenizer](notebooks/04_train_turkish_tokenizer.ipynb): does the training language or the vocabulary size matter more? | Week 2 | ✅ done |
+
+---
+
+## 02 — Quantization benchmark: Phi-3 in 16-bit, 8-bit and 4-bit
+
+**Question:** How much memory does quantization save, what does it cost in speed and quality, and does it hurt Turkish more than English?
+
+### Setup
+
+- **Model:** Phi-3-mini-4k-instruct (3.8B parameters), loaded three times with bitsandbytes:
+  - **16-bit:** bfloat16 baseline
+  - **8-bit:** LLM.int8()
+  - **4-bit NF4:** NormalFloat-4 with double quantization (QLoRA setup), bfloat16 compute
+- **Hardware:** NVIDIA GeForce RTX 5080 Laptop GPU (16 GB), Windows 11, performance mode, on AC power.
+- **Metrics:**
+  - **Memory:** model footprint and peak GPU memory during the run
+  - **Speed:** tokens per second when generating exactly 128 tokens (greedy, mean of 3 runs after a warm-up)
+  - **ARC-Challenge:** accuracy on 300 test questions, scored by log-likelihood (the answer choice with the highest mean log-probability per token)
+  - **Perplexity:** on 300 parallel Turkish and English sentences from OPUS-100 (the data of notebook 03). Values are compared only within each language, against its own 16-bit baseline.
+
+### Results
+
+| Config | Model memory | Peak memory | Speed | ARC-Challenge | Perplexity TR | Perplexity EN |
+|---|---:|---:|---:|---:|---:|---:|
+| 16-bit | 7.64 GB | 9.59 GB | 39.9 tok/s | 51.7% | 38.57 | 36.84 |
+| 8-bit | 4.02 GB (−47%) | 5.97 GB | 7.9 tok/s (0.20×) | 55.3% | 40.46 (+4.9%) | 38.67 (+5.0%) |
+| 4-bit NF4 | 2.21 GB (−71%) | 4.21 GB | 33.4 tok/s (0.83×) | 52.3% | 51.75 (+34.2%) | 48.49 (+31.6%) |
+
+<p align="center">
+  <img src="results/quantization_overview.png" width="70%">
+</p>
+<p align="center">
+  <img src="results/quantization_tr_vs_en.png" width="48%">
+</p>
+
+### Key findings
+
+1. **The memory savings are fully explained by what stays in 16-bit.** bitsandbytes quantizes only the linear layers; the embedding table and `lm_head` (2 × 32,064 × 3,072 ≈ 197M parameters, 0.39 GB) stay in bfloat16. Quantizing the remaining ~3.62B parameters to 1 byte or half a byte gives 4.02 GB and 2.21 GB, matching the measured footprints. That is why the savings are 47% and 71% instead of the theoretical 50% and 75%.
+2. **Smaller is not faster.** 4-bit runs at 0.83× the speed of 16-bit, because the weights have to be dequantized to bfloat16 for every matrix multiplication. 8-bit is 5× slower: LLM.int8() splits each multiplication into an int8 part and a 16-bit part for outlier features, and on this setup it also casts inputs from bfloat16 to float16 at every call. Quantization here buys **memory**, not speed.
+3. **8-bit is nearly lossless, 4-bit is not free.** Perplexity rises by ~5% with 8-bit and by ~32–34% with 4-bit, in both languages.
+4. **ARC differences are within noise.** With 300 questions the 95% confidence interval is about ±5.7 points, so 51.7%, 55.3% and 52.3% are statistically indistinguishable. Perplexity detected a quality loss that the multiple-choice benchmark could not.
+5. **Turkish is hurt only slightly more than English, and only at 4-bit** (+34.2% vs. +31.6%; equal at 8-bit). The direction matches the multilingual-quantization literature, but the gap is small and comes from 300 sentences, so it is weak evidence.
+6. **Phi-3's Turkish is weak at every precision.** All three configs answer the English question correctly and almost word for word the same. The Turkish answers are incoherent even in 16-bit ("veri kümne kümesi içerisindeki değerleri kümesinin kümesinin..."), so quantization has little left to break. The Turkish answers were also cut off at the 100-token limit while the English ones finished: the token tax from notebook 03 in action.
+7. **Practical takeaway:** 4-bit brings peak memory from 9.6 GB to 4.2 GB, so the same model fits on a 6–8 GB GPU at a moderate quality cost.
+
+### Limitations
+
+- One GPU, one model, 300 ARC questions and 300 sentence pairs per language.
+- Perplexity is measured on short, partly noisy subtitle sentences without context, so the absolute values are high; only the relative changes are meaningful.
+- Speeds are for a laptop GPU and batch size 1; other hardware can rank the configs differently.
 
 ---
 
@@ -136,11 +186,15 @@ llm-lab/
 
 ## How to run
 
-Open a notebook in Google Colab with the badge above and run all cells. Notebooks 03 and 04 run on a CPU runtime; notebooks 01–02 need a GPU runtime.
+Open a notebook in Google Colab with the badge above and run all cells. Notebooks 03 and 04 run on a CPU runtime. Notebook 02 needs an NVIDIA GPU with at least ~10 GB of memory for the 16-bit baseline (it was run locally on an RTX 5080 Laptop GPU; Colab L4/A100 also work). If you run it on Windows with a recent `transformers`, keep `use_kernels=False` in `load_model` (the Hub kernels need Triton, which is not available on Windows).
 
 ## References
 
 - Sennrich et al. (2016). *Neural Machine Translation of Rare Words with Subword Units.* ACL.
+- Dettmers et al. (2022). *LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale.* NeurIPS.
+- Dettmers et al. (2023). *QLoRA: Efficient Finetuning of Quantized LLMs.* NeurIPS.
+- Marchisio et al. (2024). *How Does Quantization Affect Multilingual LLMs?* Findings of EMNLP.
+- Clark et al. (2018). *Think you have Solved Question Answering? Try ARC, the AI2 Reasoning Challenge.*
 - Rust et al. (2021). *How Good is Your Tokenizer? On the Monolingual Performance of Multilingual Language Models.* ACL.
 - Petrov et al. (2023). *Language Model Tokenizers Introduce Unfairness Between Languages.* NeurIPS.
 - Alammar & Grootendorst (2024). *Hands-On Large Language Models.* O'Reilly. (course material)
