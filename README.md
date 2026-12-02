@@ -4,10 +4,78 @@ Hands-on experiments with small open LLMs, built alongside my university course 
 
 | # | Experiment | Course topic | Status |
 |---|---|---|---|
-| 01 | Decoding strategies: greedy vs. temperature / top-k / top-p on Phi-3 | Week 1, 3 | planned |
+| 01 | [Decoding strategies](notebooks/01_decoding_experiments.ipynb): greedy vs. temperature / top-k / top-p, in Turkish and English | Week 1, 3 | ✅ done |
 | 02 | [Quantization benchmark](notebooks/02_quantization_benchmark.ipynb): 16-bit vs. 8-bit vs. 4-bit (memory, speed, quality, Turkish vs. English) | Week 1, 3 | ✅ done |
 | 03 | [Turkish tokenization](notebooks/03_turkish_tokenization.ipynb): how much more do LLM tokenizers charge for Turkish? | Week 2 | ✅ done |
 | 04 | [Training a Turkish tokenizer](notebooks/04_train_turkish_tokenizer.ipynb): does the training language or the vocabulary size matter more? | Week 2 | ✅ done |
+
+**The common thread: how a small, English-centric LLM treats Turkish.**
+- Its tokenizer splits Turkish into ~1.7× more tokens than the same English content, costing 41% of the context window (03).
+- That gap comes from the tokenizer's training data, not the language: a 32K tokenizer trained on mixed data beats Phi-3's in both languages (04).
+- Inside the model, the same fragmentation shows up as a 3–4× larger top-p nucleus (less certain next-token predictions), repetition loops at low temperature and drift into other languages (01).
+- 4-bit quantization saves 71% of memory at a moderate quality cost, hurting Turkish slightly more than English (02).
+
+---
+
+## 01 — Decoding strategies: greedy, temperature, top-k, top-p
+
+**Question:** Once the model has produced a probability distribution for the next token, how does the way we *pick* from it change the generated text, and does it behave the same in Turkish and English?
+
+### Setup
+
+- **Model:** Phi-3-mini-4k-instruct in bfloat16, RTX 5080 Laptop GPU.
+- **Part 1 – distributions:** next-token probabilities for one English and one Turkish sentence start at T = 0.5 / 1.0 / 1.5, with the size of the top-p = 0.9 nucleus.
+- **Part 2 – sampling from scratch:** temperature, top-k and top-p filters and a token-by-token generation loop with a KV cache, written without `generate()`.
+- **Part 3 – experiment:** 8 strategies × 4 prompts (2 Turkish, 2 English) × 5 samples × 150 tokens, as plain-text continuation (no chat template). Metrics are token-level and compared within each language:
+  - **rep-4:** share of repeated 4-grams inside one text (loops)
+  - **distinct-2:** share of unique bigrams across the 5 samples (diversity)
+  - **self-perplexity:** how likely the model itself finds the generated text at T = 1 (too low = dull, very high = incoherent)
+
+Note: in Hugging Face `generate()`, `top_k` defaults to 50 when `do_sample=True`, so "pure" temperature sampling needs `top_k=0, top_p=1.0` set explicitly.
+
+### Results
+
+**Size of the top-p = 0.9 nucleus (tokens needed to cover 90% of the probability):**
+
+| | T = 0.5 | T = 1.0 | T = 1.5 |
+|---|---:|---:|---:|
+| English | 8 | 89 | 855 |
+| Turkish | 22 | 332 | 3,036 |
+
+**Generation metrics (mean of 2 prompts × 5 samples):**
+
+| Strategy | rep-4 TR | rep-4 EN | distinct-2 TR | distinct-2 EN | self-ppl TR | self-ppl EN |
+|---|---:|---:|---:|---:|---:|---:|
+| greedy | 0.201 | 0.003 | 0.13 | 0.18 | 2.1 | 1.8 |
+| T = 0.5 | **0.263** | 0.029 | 0.56 | 0.78 | 2.3 | 2.1 |
+| T = 1.0 | 0.018 | 0.016 | 0.83 | 0.86 | 7.6 | 5.5 |
+| T = 1.5 | 0.000 | 0.000 | 1.00 | 1.00 | **6,323** | **5,880** |
+| top-k = 10 | 0.088 | 0.011 | 0.65 | 0.82 | 3.5 | 3.0 |
+| top-k = 50 | 0.032 | 0.022 | 0.76 | 0.82 | 5.0 | 3.8 |
+| top-p = 0.9 | 0.064 | 0.022 | 0.71 | 0.81 | 4.8 | 3.3 |
+| T = 0.7 + top-p = 0.9 | 0.141 | 0.021 | 0.59 | 0.80 | 2.6 | 2.1 |
+
+<p align="center">
+  <img src="results/decoding_distributions.png" width="80%">
+</p>
+<p align="center">
+  <img src="results/decoding_metrics.png" width="90%">
+</p>
+
+### Key findings
+
+1. **Phi-3 is far less certain in Turkish.** At every temperature the Turkish nucleus is 3–4× larger than the English one (332 vs. 89 tokens at T = 1). The most likely English continuations are whole words (`␣stepped`, `␣let`, `␣invited`); the most likely Turkish ones are a bare space and single letters (`␣`, `␣y`, `␣b`, `␣g`): the model is guessing the first letter of the next word. This is notebook 03's fragmentation seen inside the probability distribution.
+2. **Repetition loops appear in Turkish, not in English.** Greedy English text does not loop at all (rep-4 = 0.003), but greedy and T = 0.5 Turkish text does (0.20 and 0.26), e.g. the same sentence repeated line after line in a fake "Student / Tutor" dialogue. Low temperature is "safe" in English and degenerate in Turkish.
+3. **T = 1.5 destroys both languages.** Self-perplexity jumps from ~5 to ~6,000 and the text becomes a mix of random English, Cyrillic, Chinese and Arabic tokens. Flattening the distribution lets thousands of junk tokens in (3,036 tokens in the Turkish nucleus).
+4. **Top-p trims the tail without losing much diversity.** Compared with pure T = 1.0 sampling, top-p = 0.9 lowers self-perplexity from 5.5 to 3.3 (EN) and 7.6 to 4.8 (TR) while distinct-2 drops only slightly. The common T = 0.7 + top-p = 0.9 setting gives the most fluent English with high diversity; in Turkish it already brings back some repetition (0.14).
+5. **There is no single best setting across languages.** The temperature that keeps English fluent and varied pushes Turkish into loops, and the temperature that breaks the Turkish loops makes Turkish incoherent. Settings tuned on English do not transfer.
+6. **Phi-3's training data shows through in Turkish.** Turkish continuations at every setting often drift into English, Spanish, code or Q&A templates ("### Input", "Student:", "# Answer"), consistent with the weak Turkish answers in notebook 02.
+
+### Limitations
+
+- 2 prompts per language and 5 samples per strategy: the trends are clear, but individual numbers are noisy.
+- All metrics are token-level. Turkish uses ~1.7× more tokens for the same content, so absolute values are not comparable across languages, only the trends across strategies.
+- `min_new_tokens` blocks the end-of-sequence token so every sample has exactly 150 tokens; this slightly changes the distribution near natural endings.
 
 ---
 
@@ -186,11 +254,15 @@ llm-lab/
 
 ## How to run
 
-Open a notebook in Google Colab with the badge above and run all cells. Notebooks 03 and 04 run on a CPU runtime. Notebook 02 needs an NVIDIA GPU with at least ~10 GB of memory for the 16-bit baseline (it was run locally on an RTX 5080 Laptop GPU; Colab L4/A100 also work). If you run it on Windows with a recent `transformers`, keep `use_kernels=False` in `load_model` (the Hub kernels need Triton, which is not available on Windows).
+Open a notebook in Google Colab with the badge above and run all cells. Notebooks 03 and 04 run on a CPU runtime. Notebooks 01 and 02 need an NVIDIA GPU with at least ~10 GB of memory for the 16-bit baseline (it was run locally on an RTX 5080 Laptop GPU; Colab L4/A100 also work). If you run it on Windows with a recent `transformers`, keep `use_kernels=False` in `load_model` (the Hub kernels need Triton, which is not available on Windows).
 
 ## References
 
 - Sennrich et al. (2016). *Neural Machine Translation of Rare Words with Subword Units.* ACL.
+- Holtzman et al. (2020). *The Curious Case of Neural Text Degeneration.* ICLR.
+- Fan et al. (2018). *Hierarchical Neural Story Generation.* ACL.
+- Welleck et al. (2020). *Neural Text Generation with Unlikelihood Training.* ICLR.
+- Li et al. (2016). *A Diversity-Promoting Objective Function for Neural Conversation Models.* NAACL.
 - Dettmers et al. (2022). *LLM.int8(): 8-bit Matrix Multiplication for Transformers at Scale.* NeurIPS.
 - Dettmers et al. (2023). *QLoRA: Efficient Finetuning of Quantized LLMs.* NeurIPS.
 - Marchisio et al. (2024). *How Does Quantization Affect Multilingual LLMs?* Findings of EMNLP.
